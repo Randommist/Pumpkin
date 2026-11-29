@@ -323,9 +323,9 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> ChunkFileManager<R, D> {
 
     /// Closes regions that are idle or over the cache capacity. Regions with staged chunks or
     /// an operation in flight stay open.
-    fn evict(&self) {
+    fn evict(&self, idle_timeout: Duration) {
         let now = self.now();
-        let idle_ms = REGION_IDLE_TIMEOUT.as_millis() as u64;
+        let idle_ms = idle_timeout.as_millis() as u64;
         let mut regions = self
             .regions
             .lock()
@@ -351,7 +351,7 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> ChunkFileManager<R, D> {
         }
     }
 
-    async fn flush_entries(&self, sync: bool, only_due: bool) {
+    async fn flush_entries(&self, sync: bool, only_due: bool) -> bool {
         let entries = self.entries();
         join_all(entries.iter().map(|entry| async {
             if let Err(err) = entry.save_pending(self.config.clone()).await {
@@ -359,17 +359,21 @@ impl<R: RegionFile, D: SingleChunkDataSerializer> ChunkFileManager<R, D> {
             }
         }))
         .await;
-        let result = run_blocking(move || {
+        run_blocking(move || {
+            let mut flushed = true;
             for entry in entries {
                 if let Err(err) = entry.flush(sync, only_due) {
                     error!("Failed writing region file: {err}");
+                    flushed = false;
                 }
             }
+            flushed
         })
-        .await;
-        if result.is_err() {
+        .await
+        .unwrap_or_else(|_| {
             error!("Region flush task failed");
-        }
+            false
+        })
     }
 }
 
@@ -508,12 +512,14 @@ where
 
     async fn flush_due(&self) {
         self.flush_entries(false, true).await;
-        self.evict();
+        self.evict(REGION_IDLE_TIMEOUT);
     }
 
     async fn flush_all(&self) {
-        self.flush_entries(true, false).await;
-        self.evict();
+        if self.flush_entries(true, false).await {
+            // A stopped level will no longer run periodic region eviction.
+            self.evict(Duration::ZERO);
+        }
     }
 
     async fn is_chunk_generated(&self, folder: &LevelFolder, coord: Vector2<i32>) -> bool {

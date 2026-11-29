@@ -600,6 +600,8 @@ impl Server {
 
         world_to_unload.shutdown().await;
         world_to_unload.unload().await;
+        // Break the Level-to-World reference after the last unload callback.
+        world_to_unload.level.world_portal.store(Arc::new(None));
 
         self.worlds.rcu(|w_list| {
             let mut new_list = (**w_list).clone();
@@ -1633,5 +1635,103 @@ impl Server {
                 plugin_name,
             );
         self.plugin_manager.fire(self, disable_event).await;
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::Server;
+    use crate::{
+        data::VanillaData,
+        entity::{Entity, item::ItemEntity},
+    };
+    use pumpkin_config::{
+        AdvancedConfiguration, BasicConfiguration, TelemetryConfig,
+        chunk::{AnvilChunkConfig, ChunkConfig},
+    };
+    use pumpkin_data::{
+        Block, dimension::Dimension, entity::EntityType, item::Item, item_stack::ItemStack,
+    };
+    use pumpkin_util::math::{vector2::Vector2, vector3::Vector3};
+    use pumpkin_world::chunk::{ChunkData, io::Dirtiable};
+    use std::{fs, path::Path, sync::Arc};
+
+    fn open_region_files(world: &Path) -> Vec<std::path::PathBuf> {
+        fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+            .filter(|path| path.starts_with(world) && path.to_string_lossy().contains(".mca"))
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unloading_world_closes_anvil_regions() {
+        let folder = tempfile::tempdir().unwrap();
+        let basic = BasicConfiguration {
+            default_level_name: folder.path().to_str().unwrap().to_owned(),
+            ..Default::default()
+        };
+        let mut advanced = AdvancedConfiguration::default();
+        advanced.world.chunk = ChunkConfig::Anvil(AnvilChunkConfig::default());
+        let server = Server::new(
+            basic,
+            advanced,
+            TelemetryConfig::default(),
+            VanillaData::default(),
+            vec![],
+        )
+        .await
+        .unwrap();
+
+        for spawn_item in [false, true] {
+            let world = server.create_world("arena".to_owned(), Dimension::OVERWORLD);
+            let root = world.level.level_folder.root_folder.clone();
+            let positions = [
+                Vector2::new(0, 0),
+                Vector2::new(32, 0),
+                Vector2::new(0, 32),
+                Vector2::new(32, 32),
+            ];
+            let chunks = positions
+                .into_iter()
+                .map(|pos| {
+                    let chunk = ChunkData::empty_sync(pos.x, pos.y);
+                    chunk.set_block_absolute_y(0, 64, 0, Block::STONE.default_state.id);
+                    chunk.mark_dirty(true);
+                    (pos, chunk)
+                })
+                .collect();
+            world.level.write_chunks(chunks).await;
+            let mut entity_chunks = Vec::new();
+            for pos in positions {
+                let chunk = world.level.get_entity_chunk(pos).await;
+                chunk.mark_dirty(true);
+                entity_chunks.push((pos, chunk));
+            }
+            world.level.write_entity_chunks(entity_chunks).await;
+            if spawn_item {
+                let entity = Entity::new(
+                    world.clone(),
+                    Vector3::new(0.5, 65.0, 0.5),
+                    &EntityType::ITEM,
+                );
+                assert!(world.spawn_entity(Arc::new(ItemEntity::new(
+                    entity,
+                    ItemStack::new(1, &Item::STONE)
+                ))));
+            }
+            assert_eq!(open_region_files(&root).len(), 8);
+            let weak = Arc::downgrade(&world);
+            drop(world);
+            server.unload_world("arena").await.unwrap();
+
+            fs::remove_dir_all(&root).unwrap();
+            let open = open_region_files(&root);
+            assert!(open.is_empty(), "unloaded regions still open: {open:?}");
+            if !spawn_item {
+                assert!(weak.upgrade().is_none());
+            }
+        }
+        server.shutdown().await;
     }
 }
